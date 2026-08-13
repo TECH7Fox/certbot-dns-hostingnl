@@ -3,6 +3,7 @@ import logging
 from typing import Any
 from typing import Callable
 from typing import Dict
+from typing import Iterable
 from typing import List
 from typing import Optional
 import requests
@@ -14,6 +15,45 @@ from certbot.plugins.dns_common import CredentialsConfiguration
 logger = logging.getLogger(__name__)
 
 ACCOUNT_URL = 'https://mijn.hosting.nl/index.php?m=APIKeyGenerator'
+
+
+def _hostingnl_zone_candidates(domain: str) -> Iterable[str]:
+    """Yield plausible Hosting.nl zones, from most to least specific.
+
+    Certbot supplies the requested identifier here, not necessarily the zone name.
+    A two-label split fails for names below public suffixes such as ``co.uk`` and
+    for Hosting.nl zones delegated below the registrable domain.  Start with
+    Certbot's public-suffix-aware guesses when they are available, then retain
+    any more-specific candidates so an explicitly managed sub-zone is not lost.
+    """
+    normalized_domain = domain.rstrip('.').lower()
+    if not normalized_domain:
+        return
+
+    seen = set()
+
+    def add(candidate: str) -> Iterable[str]:
+        candidate = candidate.rstrip('.').lower()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            yield candidate
+
+    # These include the registrable domain and stop at the public suffix on
+    # supported Certbot versions. They are ordered from most to least specific.
+    try:
+        guesses = dns_common.base_domain_name_guesses(normalized_domain)
+    except (AttributeError, ValueError):  # pragma: no cover - old Certbot fallback
+        guesses = []
+
+    for candidate in guesses:
+        yield from add(candidate)
+
+    # Older Certbot versions expose simple suffix guesses. Keep a local fallback
+    # so the provider can still find a managed sub-zone, but do not use this to
+    # determine a zone by itself: API lookup below decides which candidate exists.
+    labels = normalized_domain.split('.')
+    for index in range(len(labels)):
+        yield from add('.'.join(labels[index:]))
 
 
 class Authenticator(dns_common.DNSAuthenticator):
@@ -31,6 +71,7 @@ class Authenticator(dns_common.DNSAuthenticator):
         super().__init__(*args, **kwargs)
         self.credentials: Optional[CredentialsConfiguration] = None
         self.record_id: Optional[str] = None
+        self.zone: Optional[str] = None
 
     @classmethod
     def add_parser_arguments(
@@ -61,16 +102,21 @@ class Authenticator(dns_common.DNSAuthenticator):
         )
 
     def _perform(self, domain: str, validation_name: str, validation: str) -> None:
-        self.record_id = self._get_hostingnl_client().add_txt_record(
-            domain,
+        client = self._get_hostingnl_client()
+        self.zone = client.find_zone(domain)
+        self.record_id = client.add_txt_record(
+            self.zone,
             validation_name,
             validation,
             self.ttl,
         )
 
     def _cleanup(self, domain: str, validation_name: str, validation: str) -> None:
-        self._get_hostingnl_client().del_txt_record(domain, self.record_id)
+        if self.record_id:
+            client = self._get_hostingnl_client()
+            client.del_txt_record(self.zone or client.find_zone(domain), self.record_id)
         self.record_id = None
+        self.zone = None
 
     def _get_hostingnl_client(self) -> "_HostingnlClient":
         if not self.credentials:  # pragma: no cover
@@ -79,13 +125,32 @@ class Authenticator(dns_common.DNSAuthenticator):
 
 
 class _HostingnlClient:
-    """
-    Encapsulates all communication with the Hosting.nl API.
-    """
+    """Encapsulates all communication with the Hosting.nl API."""
 
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
         self.api_url = "https://api.hosting.nl"
+
+    def find_zone(self, domain: str) -> str:
+        """Return the most-specific domain candidate managed by Hosting.nl."""
+        for candidate in _hostingnl_zone_candidates(domain):
+            try:
+                response = requests.get(
+                    f"{self.api_url}/domains/{candidate}/dns",
+                    headers={"API-TOKEN": self.api_key},
+                )
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                logger.debug("Found Hosting.nl zone %s for domain %s", candidate, domain)
+                return candidate
+            except requests.RequestException as error:
+                logger.error("Error communicating with the Hosting.nl API: %s", error)
+                raise errors.PluginError(
+                    "Error communicating with the Hosting.nl API: {0}".format(error))
+
+        raise errors.PluginError(
+            "Unable to find a Hosting.nl DNS zone for {0}".format(domain))
 
     def add_txt_record(
         self,
@@ -94,16 +159,7 @@ class _HostingnlClient:
         record_content: str,
         record_ttl: int,
     ) -> str:
-        """
-        Add a TXT record using the supplied information.
-
-        :param str domain: The domain to use to look up the Hosting.nl zone.
-        :param str record_name: The record name (typically beginning with '_acme-challenge.').
-        :param str record_content: The record content (typically the challenge validation).
-        :param int record_ttl: The record TTL (number of seconds that the record may be cached).
-        :raises certbot.errors.PluginError: if an error occurs communicating with the Hosting.nl API
-        """
-
+        """Add a TXT record using the supplied information."""
         data = [{
             'type': 'TXT',
             'name': record_name,
@@ -113,50 +169,36 @@ class _HostingnlClient:
         }]
 
         try:
-            logger.debug(f"Attempting to add record to domain {domain}")
-            url = f"{self.api_url}/domains/{domain}/dns"
+            logger.debug("Attempting to add record to domain %s", domain)
             response = requests.post(
-                url,
+                f"{self.api_url}/domains/{domain}/dns",
                 headers={"API-TOKEN": self.api_key},
                 json=data,
             )
             response.raise_for_status()
             logger.debug('Response: %s', response.json())
             record_id = response.json()["data"][0]["id"]
-        except Exception as e:
-            logger.error(f"Error communicating with the Hosting.nl API: {e}")
-            raise errors.PluginError("Error communicating with the Hosting.nl API: {e}")
+        except requests.RequestException as error:
+            logger.error("Error communicating with the Hosting.nl API: %s", error)
+            raise errors.PluginError(
+                "Error communicating with the Hosting.nl API: {0}".format(error))
 
-        logger.debug(f"Successfully added TXT record with record_id: {record_id}")
+        logger.debug("Successfully added TXT record with record_id: %s", record_id)
         return record_id
 
     def del_txt_record(self, domain: str, record_id: str) -> None:
-        """
-        Delete a TXT record using the supplied information.
-
-        Note that both the record's name and content are used to ensure that similar records
-        created concurrently (e.g., due to concurrent invocations of this plugin) are not deleted.
+        """Delete a TXT record using the supplied information.
 
         Failures are logged, but not raised.
-
-        :param str domain: The domain to use to look up the Hostingnl zone.
-        :param str record_id: The record ID to delete.
         """
-
-        logger.debug(f"Attempting to delete record with record_id: {record_id}")
-        data = [{
-            "id": record_id,
-        }]
-
+        logger.debug("Attempting to delete record with record_id: %s", record_id)
         try:
-            url = f"{self.api_url}/domains/{domain}/dns"
             response = requests.delete(
-                url,
+                f"{self.api_url}/domains/{domain}/dns",
                 headers={"API-TOKEN": self.api_key},
-                json=data,
+                json=[{"id": record_id}],
             )
             response.raise_for_status()
-            logger.debug(f"Response: {response.json()}")
-        except Exception as e:
-            logger.debug('Encountered error finding zone_id during deletion: %s', e)
-            return
+            logger.debug("Response: %s", response.json())
+        except requests.RequestException as error:
+            logger.debug("Encountered error deleting record: %s", error)
